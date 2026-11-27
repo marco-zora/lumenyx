@@ -1,5 +1,5 @@
 ## WORKSPACE EXECUTIVE SUMMARY (YAML)
-# Generated: 2026-11-05T19:02:39.6158292+01:00
+# Generated: 2026-11-27T19:03:07.2694030+01:00
 # Root: D:\BlazorPWA
 Architecture:
   Type: Backend (C#/.NET)
