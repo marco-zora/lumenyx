@@ -39,6 +39,7 @@
 
             <input type="password"
                    @bind="Password"
+                   @bind:event="oninput"
                    placeholder="Password"
                    disabled="@IsConnecting"
                    @onkeydown="HandlePasswordKeyDown" />
