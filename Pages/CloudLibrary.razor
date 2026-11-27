@@ -3,9 +3,14 @@
 @using System.Net
 @using System.Text
 @using System.Xml.Linq
+@using Microsoft.JSInterop
+@using Microsoft.AspNetCore.Components.WebAssembly.Http
+
+@implements IAsyncDisposable
 
 @inject HttpClient Http
 @inject NextcloudSession Session
+@inject IJSRuntime JS
 
 
 <div class="cloud-library">
@@ -25,11 +30,23 @@
             }
         </div>
 
-        <button class="refresh-button"
-                @onclick="LoadCollections"
-                disabled="@loading">
-            ↻ Aggiorna
-        </button>
+        <div class="library-actions">
+
+            <button class="refresh-button"
+                    type="button"
+                    @onclick="LoadCollections"
+                    disabled="@loading">
+                ↻ Aggiorna
+            </button>
+
+            <button class="refresh-button"
+                    type="button"
+                    @onclick="SynchronizeVideosAsync"
+                    disabled="@loading">
+                ⟳ Sincronizza
+            </button>
+
+        </div>
 
     </div>
 
@@ -39,6 +56,7 @@
         <div class="collection-header">
 
             <button class="back-button"
+                    type="button"
                     @onclick="CloseCollection"
                     disabled="@loading">
                 ←
@@ -63,7 +81,16 @@
     @if (loading)
     {
         <div class="library-message">
-            Caricamento...
+
+            @if (!string.IsNullOrWhiteSpace(syncMessage))
+            {
+                @syncMessage
+            }
+            else
+            {
+                <span>Caricamento...</span>
+            }
+
         </div>
     }
     else if (!string.IsNullOrWhiteSpace(error))
@@ -72,74 +99,89 @@
             @error
         </div>
     }
-    else if (mediaItems.Count == 0)
-    {
-        <div class="library-message">
-            Nessun elemento presente nella libreria.
-        </div>
-    }
     else
     {
-        <div class="media-grid">
+        @if (!string.IsNullOrWhiteSpace(syncMessage))
+        {
+            <div class="library-message">
+                @syncMessage
+            </div>
+        }
 
-            @foreach (var media in mediaItems)
-            {
-                <div class="media-card"
-                     @onclick="() => OpenCollection(media)"
-                     style="cursor: @(media.IsFolder ? "pointer" : "default")">
+        @if (mediaItems.Count == 0)
+        {
+            <div class="library-message">
+                Nessun elemento presente nella libreria.
+            </div>
+        }
+        else
+        {
+            <div class="media-grid">
 
-                    <div class="media-preview">
+                @foreach (var media in mediaItems)
+                {
+                    <div class="media-card"
+                         @onclick="() => OpenCollection(media)"
+                         style="cursor: @(media.IsFolder ? "pointer" : "default")">
 
-                        @if (media.IsFolder)
-                        {
-                            <span>📁</span>
-                        }
-                        else if (media.ContentType.StartsWith("image/"))
-                        {
-                            <span>🖼️</span>
-                        }
-                        else if (media.ContentType.StartsWith("video/"))
-                        {
-                            @*<span>▶️</span>*@
-                            <video class="media-video"
-                                   src="@(GetMediaUrl(media) + "#t=0.001")"
-                                   crossorigin="use-credentials"
-                                   muted                                   
-                                   playsinline
-                                   preload="metadata">
-                            </video>
-                            @*autoplay e loop servono per riprodurre il video nella cards come preview*@
+                        <div class="media-preview">
 
+                            @if (media.IsFolder)
+                            {
+                                <span>📁</span>
+                            }
+                            else if (
+                                media.ContentType.StartsWith(
+                                    "video/",
+                                    StringComparison.OrdinalIgnoreCase))
+                            {
+                                @if (!string.IsNullOrWhiteSpace(
+                                    media.LocalThumbnailUrl))
+                                {
+                                    <img class="media-video"
+                                         src="@media.LocalThumbnailUrl"
+                                         alt="@media.Name" />
+                                }
+                            }
+                            else if (
+                                media.ContentType.StartsWith(
+                                    "image/",
+                                    StringComparison.OrdinalIgnoreCase))
+                            {
+                                <span>🖼️</span>
+                            }
+                            else if (
+                                media.ContentType.Equals(
+                                    "application/pdf",
+                                    StringComparison.OrdinalIgnoreCase))
+                            {
+                                <span>📄</span>
+                            }
+                            else
+                            {
+                                <span>📦</span>
+                            }
 
-                        }
-                        else if (media.ContentType == "application/pdf")
-                        {
-                            <span>📄</span>
-                        }
-                        else
-                        {
-                            <span>📦</span>
-                        }
-
-                    </div>
-
-                    <div class="media-info">
-
-                        <div class="media-name"
-                             title="@media.Name">
-                            @media.Name
                         </div>
 
-                        <div class="media-type">
-                            @GetMediaDescription(media)
+                        <div class="media-info">
+
+                            <div class="media-name"
+                                 title="@media.Name">
+                                @media.Name
+                            </div>
+
+                            <div class="media-type">
+                                @GetMediaDescription(media)
+                            </div>
+
                         </div>
 
                     </div>
+                }
 
-                </div>
-            }
-
-        </div>
+            </div>
+        }
     }
 
 </div>
@@ -155,6 +197,8 @@
 
     private string? error;
 
+    private string? syncMessage;
+
 
     private List<CloudMediaItem> mediaItems = new();
 
@@ -169,22 +213,34 @@
 
 
     // ---------------------------------------------------------
-    // CARICA LA ROOT DELLA LIBRERIA: UPLOADS
+    // CARICA LA ROOT DELLA LIBRERIA
     // ---------------------------------------------------------
 
     private async Task LoadCollections()
     {
         error = null;
 
+        syncMessage = null;
+
+
+        await ReleaseThumbnailUrlsAsync();
+
+
         mediaItems.Clear();
 
         selectedCollection = null;
 
 
-        if (string.IsNullOrWhiteSpace(Session.Username) ||
-            string.IsNullOrWhiteSpace(Session.Password))
+        if (
+            string.IsNullOrWhiteSpace(
+                Session.Username) ||
+            string.IsNullOrWhiteSpace(
+                Session.Password)
+        )
         {
-            error = "Nessuna connessione cloud attiva.";
+            error =
+                "Nessuna connessione cloud attiva.";
+
             return;
         }
 
@@ -195,34 +251,50 @@
         try
         {
             string encodedUsername =
-                Uri.EscapeDataString(Session.Username);
+                Uri.EscapeDataString(
+                    Session.Username
+                );
 
-
-            /*
-             * UPLOADS è la root logica della libreria Lumenyx.
-             */
 
             string webDavUrl =
                 $"{WorkerBaseUrl}/remote.php/dav/files/{encodedUsername}/";
 
 
             using HttpRequestMessage request =
-                CreatePropFindRequest(webDavUrl);
+                CreatePropFindRequest(
+                    webDavUrl
+                );
 
 
             using HttpResponseMessage response =
-                await Http.SendAsync(request);
+                await Http.SendAsync(
+                    request
+                );
 
 
-            if (response.StatusCode ==
+            if (
+                response.StatusCode ==
                     HttpStatusCode.MultiStatus ||
-                response.IsSuccessStatusCode)
+                response.IsSuccessStatusCode
+            )
             {
                 string xml =
                     await response.Content.ReadAsStringAsync();
 
 
                 ParseMedia(xml);
+
+
+                /*
+                 * IMPORTANTE:
+                 *
+                 * Cerchiamo le thumbnail in IndexedDB
+                 * indipendentemente dalla presenza dei file
+                 * .thumb su Nextcloud.
+                 */
+
+                await LoadCachedThumbnailUrlsAsync();
+
 
                 return;
             }
@@ -236,7 +308,8 @@
         catch (Exception ex)
         {
             error =
-                $"Errore durante la lettura del cloud: {ex.Message}";
+                $"Errore durante la lettura del cloud: " +
+                $"{ex.Message}";
         }
         finally
         {
@@ -254,6 +327,12 @@
     {
         error = null;
 
+        syncMessage = null;
+
+
+        await ReleaseThumbnailUrlsAsync();
+
+
         mediaItems.Clear();
 
         selectedCollection = collection;
@@ -269,7 +348,8 @@
 
             if (!path.StartsWith("/"))
             {
-                path = "/" + path;
+                path =
+                    "/" + path;
             }
 
 
@@ -278,22 +358,37 @@
 
 
             using HttpRequestMessage request =
-                CreatePropFindRequest(webDavUrl);
+                CreatePropFindRequest(
+                    webDavUrl
+                );
 
 
             using HttpResponseMessage response =
-                await Http.SendAsync(request);
+                await Http.SendAsync(
+                    request
+                );
 
 
-            if (response.StatusCode ==
+            if (
+                response.StatusCode ==
                     HttpStatusCode.MultiStatus ||
-                response.IsSuccessStatusCode)
+                response.IsSuccessStatusCode
+            )
             {
                 string xml =
                     await response.Content.ReadAsStringAsync();
 
 
                 ParseMedia(xml);
+
+
+                /*
+                 * Legge sempre IndexedDB per tutti i video,
+                 * anche se il .thumb remoto è stato cancellato.
+                 */
+
+                await LoadCachedThumbnailUrlsAsync();
+
 
                 return;
             }
@@ -344,9 +439,10 @@
     private HttpRequestMessage CreatePropFindRequest(
         string webDavUrl)
     {
-        HttpRequestMessage request = new(
-            new HttpMethod("PROPFIND"),
-            webDavUrl);
+        HttpRequestMessage request =
+            new(
+                new HttpMethod("PROPFIND"),
+                webDavUrl);
 
 
         request.Headers.TryAddWithoutValidation(
@@ -377,10 +473,15 @@
             """;
 
 
-        request.Content = new StringContent(
-            requestBody,
-            Encoding.UTF8,
-            "application/xml");
+        request.Content =
+            new StringContent(
+                requestBody,
+                Encoding.UTF8,
+                "application/xml");
+
+
+        request.SetBrowserRequestCredentials(
+            BrowserRequestCredentials.Include);
 
 
         return request;
@@ -388,10 +489,11 @@
 
 
     // ---------------------------------------------------------
-    // PARSE CARTELLE + FILE
+    // PARSE CARTELLE + FILE + THUMBNAIL REMOTE
     // ---------------------------------------------------------
 
-    private void ParseMedia(string xml)
+    private void ParseMedia(
+        string xml)
     {
         XDocument document =
             XDocument.Parse(xml);
@@ -404,7 +506,36 @@
         var responses =
             document
                 .Descendants(dav + "response")
-                .Skip(1);
+                .Skip(1)
+                .ToList();
+
+
+        /*
+         * Raccoglie i percorsi dei .thumb ancora presenti
+         * su Nextcloud.
+         *
+         * Queste informazioni servono esclusivamente per
+         * HasThumbnail, cioè per conoscere lo stato remoto.
+         */
+
+        HashSet<string> thumbnailPaths =
+            new(
+                responses
+                    .Select(
+                        response =>
+                            response
+                                .Element(dav + "href")
+                                ?.Value)
+                    .Where(
+                        href =>
+                            !string.IsNullOrWhiteSpace(href) &&
+                            href.EndsWith(
+                                ".thumb",
+                                StringComparison.OrdinalIgnoreCase))
+                    .Select(
+                        href =>
+                            href!),
+                StringComparer.OrdinalIgnoreCase);
 
 
         foreach (var response in responses)
@@ -458,11 +589,14 @@
 
 
             string decodedHref =
-                Uri.UnescapeDataString(href);
+                Uri.UnescapeDataString(
+                    href
+                );
 
 
             string name =
-                !string.IsNullOrWhiteSpace(displayName)
+                !string.IsNullOrWhiteSpace(
+                    displayName)
                     ? displayName
                     : decodedHref
                         .TrimEnd('/')
@@ -470,34 +604,552 @@
                         .Last();
 
 
+            /*
+             * I file .thumb sono file interni.
+             * Non devono apparire nella libreria.
+             */
+
+            if (
+                name.EndsWith(
+                    ".thumb",
+                    StringComparison.OrdinalIgnoreCase)
+            )
+            {
+                continue;
+            }
+
+
+            /*
+             * HasThumbnail descrive solamente la presenza
+             * della copia remota su Nextcloud.
+             */
+
+            bool hasThumbnail =
+                thumbnailPaths.Contains(
+                    href + ".thumb"
+                );
+
+
             mediaItems.Add(
                 new CloudMediaItem
                 {
-                    Name = name,
-                    Path = href,
-                    ContentType = contentType ?? "",
-                    Size = size,
-                    IsFolder = isFolder
+                    Name =
+                        name,
+
+                    Path =
+                        href,
+
+                    ContentType =
+                        contentType ?? "",
+
+                    Size =
+                        size,
+
+                    IsFolder =
+                        isFolder,
+
+                    HasThumbnail =
+                        hasThumbnail,
+
+                    LocalThumbnailUrl =
+                        null
                 });
         }
 
 
-        // Prima le collezioni, poi i file
         mediaItems =
             mediaItems
-                .OrderByDescending(x => x.IsFolder)
-                .ThenBy(x => x.Name)
+                .OrderByDescending(
+                    item =>
+                        item.IsFolder)
+                .ThenBy(
+                    item =>
+                        item.Name)
                 .ToList();
     }
 
 
     // ---------------------------------------------------------
-    // TORNA ALLA ROOT UPLOADS
+    // LEGGE LE THUMBNAIL PRESENTI IN INDEXEDDB
+    //
+    // IMPORTANTE:
+    // non controlla HasThumbnail, perché la copia remota
+    // potrebbe essere stata cancellata mentre quella locale
+    // è ancora presente in IndexedDB.
+    // ---------------------------------------------------------
+
+    private async Task LoadCachedThumbnailUrlsAsync()
+    {
+        foreach (
+            CloudMediaItem media
+            in mediaItems)
+        {
+            /*
+             * Controlliamo solamente:
+             *
+             * 1. non deve essere una cartella;
+             * 2. deve essere un video.
+             *
+             * Non controlliamo HasThumbnail.
+             */
+
+            if (
+                media.IsFolder ||
+                !media.ContentType.StartsWith(
+                    "video/",
+                    StringComparison.OrdinalIgnoreCase)
+            )
+            {
+                continue;
+            }
+
+
+            string thumbnailUrl =
+                GetThumbnailUrl(media);
+
+
+            try
+            {
+                string? localUrl =
+                    await JS.InvokeAsync<string?>(
+                        "lumenyxThumbnails.getCachedThumbnailUrl",
+                        thumbnailUrl);
+
+
+                media.LocalThumbnailUrl =
+                    localUrl;
+            }
+            catch (Exception ex)
+            {
+                media.LocalThumbnailUrl =
+                    null;
+
+
+                Console.WriteLine(
+                    $"Errore lettura cache '{media.Name}': " +
+                    $"{ex.Message}");
+            }
+        }
+
+
+        StateHasChanged();
+    }
+
+
+    // ---------------------------------------------------------
+    // LEGGE DA INDEXEDDB LA THUMBNAIL DI UNA SOLA CARD
+    //
+    // Anche qui non controlliamo HasThumbnail.
+    // ---------------------------------------------------------
+
+    private async Task LoadCachedThumbnailUrlAsync(
+        CloudMediaItem media)
+    {
+        if (
+            media.IsFolder ||
+            !media.ContentType.StartsWith(
+                "video/",
+                StringComparison.OrdinalIgnoreCase)
+        )
+        {
+            media.LocalThumbnailUrl =
+                null;
+
+            return;
+        }
+
+
+        /*
+         * Se esiste già un vecchio URL blob,
+         * lo liberiamo prima di crearne uno nuovo.
+         */
+
+        if (
+            !string.IsNullOrWhiteSpace(
+                media.LocalThumbnailUrl)
+        )
+        {
+            try
+            {
+                await JS.InvokeVoidAsync(
+                    "lumenyxThumbnails.revokeObjectUrl",
+                    media.LocalThumbnailUrl);
+            }
+            catch
+            {
+            }
+
+
+            media.LocalThumbnailUrl =
+                null;
+        }
+
+
+        string thumbnailUrl =
+            GetThumbnailUrl(media);
+
+
+        media.LocalThumbnailUrl =
+            await JS.InvokeAsync<string?>(
+                "lumenyxThumbnails.getCachedThumbnailUrl",
+                thumbnailUrl);
+    }
+
+
+    // ---------------------------------------------------------
+    // RILASCIA GLI URL blob: GENERATI DA INDEXEDDB
+    //
+    // Questa funzione non cancella i record da IndexedDB.
+    // Libera soltanto gli URL temporanei presenti in RAM.
+    // ---------------------------------------------------------
+
+    private async Task ReleaseThumbnailUrlsAsync()
+    {
+        foreach (
+            CloudMediaItem media
+            in mediaItems)
+        {
+            if (
+                string.IsNullOrWhiteSpace(
+                    media.LocalThumbnailUrl)
+            )
+            {
+                continue;
+            }
+
+
+            try
+            {
+                await JS.InvokeVoidAsync(
+                    "lumenyxThumbnails.revokeObjectUrl",
+                    media.LocalThumbnailUrl);
+            }
+            catch
+            {
+            }
+
+
+            media.LocalThumbnailUrl =
+                null;
+        }
+    }
+
+
+    // ---------------------------------------------------------
+    // SINCRONIZZA TUTTI I VIDEO DELLA CARTELLA CORRENTE
+    // ---------------------------------------------------------
+
+    private async Task SynchronizeVideosAsync()
+    {
+        if (loading)
+            return;
+
+
+        error = null;
+
+        syncMessage = null;
+
+
+        if (
+            string.IsNullOrWhiteSpace(
+                Session.Username) ||
+            string.IsNullOrWhiteSpace(
+                Session.Password)
+        )
+        {
+            error =
+                "Nessuna connessione cloud attiva.";
+
+            return;
+        }
+
+
+        List<CloudMediaItem> allVideos =
+            mediaItems
+                .Where(
+                    media =>
+                        !media.IsFolder &&
+                        media.ContentType.StartsWith(
+                            "video/",
+                            StringComparison.OrdinalIgnoreCase))
+                .ToList();
+
+
+        if (allVideos.Count == 0)
+        {
+            syncMessage =
+                "Nessun video presente nella cartella corrente.";
+
+            return;
+        }
+
+
+        /*
+         * La generazione dei .thumb dipende dallo stato remoto.
+         *
+         * Se il .thumb è stato cancellato da Nextcloud,
+         * HasThumbnail è false e Sincronizza lo rigenera.
+         *
+         * La copia eventualmente presente in IndexedDB
+         * continua comunque a essere mostrata.
+         */
+
+        List<CloudMediaItem> videosToProcess =
+            allVideos
+                .Where(
+                    media =>
+                        !media.HasThumbnail)
+                .ToList();
+
+
+        int alreadyPresent =
+            allVideos.Count -
+            videosToProcess.Count;
+
+
+        loading = true;
+
+
+        int created = 0;
+
+        int failed = 0;
+
+        int cached = 0;
+
+        int alreadyCached = 0;
+
+        int cacheFailed = 0;
+
+
+        try
+        {
+            // -------------------------------------------------
+            // GENERA I .thumb MANCANTI SU NEXTCLOUD
+            // -------------------------------------------------
+
+            for (
+                int index = 0;
+                index < videosToProcess.Count;
+                index++)
+            {
+                CloudMediaItem video =
+                    videosToProcess[index];
+
+
+                syncMessage =
+                    $"Generazione " +
+                    $"{index + 1} / {videosToProcess.Count}: " +
+                    $"{video.Name}";
+
+
+                StateHasChanged();
+
+                await Task.Yield();
+
+
+                try
+                {
+                    string videoUrl =
+                        GetMediaUrl(video);
+
+
+                    string thumbnailUrl =
+                        GetThumbnailUrl(video);
+
+
+                    bool result =
+                        await JS.InvokeAsync<bool>(
+                            "lumenyxThumbnails.createVideoThumbnail",
+                            videoUrl,
+                            thumbnailUrl,
+                            Session.Username,
+                            Session.Password);
+
+
+                    if (result)
+                    {
+                        /*
+                         * Il .thumb remoto ora esiste.
+                         */
+
+                        video.HasThumbnail =
+                            true;
+
+
+                        /*
+                         * createVideoThumbnail ha già salvato
+                         * il Blob anche in IndexedDB.
+                         */
+
+                        await LoadCachedThumbnailUrlAsync(
+                            video
+                        );
+
+
+                        created++;
+
+
+                        StateHasChanged();
+
+                        await Task.Yield();
+                    }
+                    else
+                    {
+                        failed++;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    failed++;
+
+
+                    Console.WriteLine(
+                        $"Errore thumbnail '{video.Name}': " +
+                        $"{ex.Message}");
+                }
+            }
+
+
+            // -------------------------------------------------
+            // COPIA IN INDEXEDDB I .thumb REMOTI
+            // GIÀ PRESENTI SU NEXTCLOUD
+            // -------------------------------------------------
+
+            for (
+                int index = 0;
+                index < allVideos.Count;
+                index++)
+            {
+                CloudMediaItem video =
+                    allVideos[index];
+
+
+                /*
+                 * Per scaricare da Nextcloud deve esistere
+                 * una copia remota.
+                 */
+
+                if (!video.HasThumbnail)
+                    continue;
+
+
+                string thumbnailUrl =
+                    GetThumbnailUrl(video);
+
+
+                syncMessage =
+                    $"Cache locale " +
+                    $"{index + 1} / {allVideos.Count}: " +
+                    $"{video.Name}";
+
+
+                StateHasChanged();
+
+                await Task.Yield();
+
+
+                try
+                {
+                    string cacheResult =
+                        await JS.InvokeAsync<string>(
+                            "lumenyxThumbnails.cacheRemoteThumbnail",
+                            thumbnailUrl,
+                            Session.Username,
+                            Session.Password);
+
+
+                    if (
+                        cacheResult ==
+                        "cached"
+                    )
+                    {
+                        cached++;
+                    }
+                    else if (
+                        cacheResult ==
+                        "already-cached"
+                    )
+                    {
+                        alreadyCached++;
+                    }
+
+
+                    /*
+                     * Recupera il Blob da IndexedDB e aggiorna
+                     * il preview della card.
+                     */
+
+                    await LoadCachedThumbnailUrlAsync(
+                        video
+                    );
+
+
+                    StateHasChanged();
+
+                    await Task.Yield();
+                }
+                catch (Exception ex)
+                {
+                    cacheFailed++;
+
+
+                    Console.WriteLine(
+                        $"Errore cache IndexedDB '{video.Name}': " +
+                        $"{ex.Message}");
+                }
+            }
+
+
+            // -------------------------------------------------
+            // RISULTATO FINALE
+            // -------------------------------------------------
+
+            if (
+                failed == 0 &&
+                cacheFailed == 0
+            )
+            {
+                syncMessage =
+                    $"Sincronizzazione completata. " +
+                    $"{allVideos.Count} video analizzati, " +
+                    $"{alreadyPresent} thumbnail remote già presenti, " +
+                    $"{created} thumbnail create, " +
+                    $"{cached} copiate nella cache locale, " +
+                    $"{alreadyCached} già presenti in IndexedDB.";
+            }
+            else
+            {
+                syncMessage =
+                    $"Sincronizzazione completata con errori. " +
+                    $"{allVideos.Count} video analizzati, " +
+                    $"{alreadyPresent} thumbnail remote già presenti, " +
+                    $"{created} thumbnail create, " +
+                    $"{cached} copiate nella cache locale, " +
+                    $"{alreadyCached} già presenti in IndexedDB, " +
+                    $"{failed + cacheFailed} operazioni non riuscite.";
+            }
+        }
+        catch (Exception ex)
+        {
+            error =
+                $"Errore durante la sincronizzazione: " +
+                $"{ex.Message}";
+        }
+        finally
+        {
+            loading = false;
+        }
+    }
+
+
+    // ---------------------------------------------------------
+    // TORNA ALLA ROOT
     // ---------------------------------------------------------
 
     private async Task CloseCollection()
     {
         selectedCollection = null;
+
 
         await LoadCollections();
     }
@@ -514,20 +1166,40 @@
             return "Collezione multimediale";
 
 
-        if (media.ContentType.StartsWith("image/"))
+        if (
+            media.ContentType.StartsWith(
+                "image/",
+                StringComparison.OrdinalIgnoreCase)
+        )
+        {
             return "Immagine";
+        }
 
 
-        if (media.ContentType.StartsWith("video/"))
+        if (
+            media.ContentType.StartsWith(
+                "video/",
+                StringComparison.OrdinalIgnoreCase)
+        )
+        {
             return "Video";
+        }
 
 
-        if (media.ContentType == "application/pdf")
+        if (
+            media.ContentType.Equals(
+                "application/pdf",
+                StringComparison.OrdinalIgnoreCase)
+        )
+        {
             return "PDF";
+        }
 
 
-        if (!string.IsNullOrWhiteSpace(
-                media.ContentType))
+        if (
+            !string.IsNullOrWhiteSpace(
+                media.ContentType)
+        )
         {
             return media.ContentType;
         }
@@ -537,17 +1209,68 @@
     }
 
 
-    private string GetMediaUrl(CloudMediaItem media)
+    // ---------------------------------------------------------
+    // URL MEDIA ORIGINALE
+    // ---------------------------------------------------------
+
+    private string GetMediaUrl(
+        CloudMediaItem media)
     {
-        string path = media.Path;
+        string path =
+            media.Path;
+
 
         if (!path.StartsWith("/"))
-            path = "/" + path;
+        {
+            path =
+                "/" + path;
+        }
+
 
         return WorkerBaseUrl + path;
     }
 
-   
+
+    // ---------------------------------------------------------
+    // CHIAVE DELLA THUMBNAIL
+    //
+    // Questa stringa viene utilizzata:
+    //
+    // 1. come URL remoto del .thumb;
+    // 2. come chiave del record in IndexedDB.
+    // ---------------------------------------------------------
+
+    private string GetThumbnailUrl(
+        CloudMediaItem media)
+    {
+        string path =
+            media.Path + ".thumb";
+
+
+        if (!path.StartsWith("/"))
+        {
+            path =
+                "/" + path;
+        }
+
+
+        return WorkerBaseUrl + path;
+    }
+
+
+    // ---------------------------------------------------------
+    // RILASCIO RISORSE
+    //
+    // Non cancella IndexedDB.
+    // Libera soltanto gli URL blob temporanei.
+    // ---------------------------------------------------------
+
+    public async ValueTask DisposeAsync()
+    {
+        await ReleaseThumbnailUrlsAsync();
+    }
+
+
     // ---------------------------------------------------------
     // MODELLI LOCALI
     // ---------------------------------------------------------
@@ -571,5 +1294,28 @@
         public long Size { get; set; }
 
         public bool IsFolder { get; set; }
+
+
+        /*
+         * true:
+         * il file .thumb esiste su Nextcloud.
+         *
+         * false:
+         * il file .thumb non esiste su Nextcloud.
+         *
+         * Non descrive lo stato della cache locale.
+         */
+
+        public bool HasThumbnail { get; set; }
+
+
+        /*
+         * URL blob: temporaneo ottenuto da IndexedDB.
+         *
+         * Se valorizzato, il preview viene mostrato anche
+         * quando HasThumbnail è false.
+         */
+
+        public string? LocalThumbnailUrl { get; set; }
     }
 }
